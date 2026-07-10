@@ -1,0 +1,10 @@
+node_modules/
+.DS_Store
+*.log
+# fable-for-opus activation marker — local discipline, not a repo artifact
+.fable/
+# token-guard's own session state, if someone points TOKEN_GUARD_HOME here
+sessions/
+inventory.json
+cadence.json
+.gatekeeper/

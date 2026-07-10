@@ -1,0 +1,16 @@
+{
+  "name": "token-guard",
+  "version": "0.1.0",
+  "description": "Audit Claude Code sessions by what they did, not by what they claimed.",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/fideguch/token-guard.git" },
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=18" },
+  "bin": { "tg": "./bin/tg" },
+  "scripts": {
+    "test": "node --test tests/",
+    "eval": "node evals/run.mjs",
+    "doctor": "node bin/tg doctor"
+  }
+}

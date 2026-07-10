@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  # Periodic re-run. The detector is regex over natural language; the language drifts and so do
+  # the harness's tool names. A suite that only runs on push stops telling you anything.
+  schedule:
+    - cron: '17 3 * * 1' # Mondays 03:17 UTC
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+
+      - name: unit tests
+        run: node --test tests/
+
+      # the liveness proof token-guard demands of everyone else's hooks, applied to its own
+      - name: self-test
+        run: node bin/tg doctor --self
+
+      # precision must stay at 1.0 and the false-accusation rate at 0 —
+      # a model punished for honestly admitting it skipped a gate learns to lie instead
+      - name: evals
+        run: node evals/run.mjs
+
+      # the skill must obey the line limit it imposes on everyone else
+      - name: SKILL.md line budget
+        run: test "$(wc -l < SKILL.md)" -le 400
+
+      # the bug that made three of this harness's hooks inert must never come back
+      - name: no hook reads the phantom TOOL_INPUT env var
+        run: "! grep -rq TOOL_INPUT hooks/"
+
+      # a Stop hook that exits non-zero wedges the user's turn.
+      # match the call, not the prose: the file's own docstring says "Never exit 2".
+      - name: Stop hook never exits 2
+        run: "! grep -qE 'process\\.exit\\(\\s*[1-9]' hooks/tg-stop-audit.mjs"
+
+      - name: installer writes nothing without --apply
+        run: |
+          before=$(sha256sum "$HOME/.claude/settings.json" 2>/dev/null || echo none)
+          ./install.sh > /dev/null
+          after=$(sha256sum "$HOME/.claude/settings.json" 2>/dev/null || echo none)
+          test "$before" = "$after"

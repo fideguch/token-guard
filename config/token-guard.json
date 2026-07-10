@@ -1,0 +1,6 @@
+{
+  "$comment": "Repo defaults. User overrides go in ~/.claude/token-guard/config.json and win. See lib/config.mjs for the full schema and every default.",
+  "mode": "warn",
+  "entryGate": true,
+  "excludeSelfNamedSkill": true
+}

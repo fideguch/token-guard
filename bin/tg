@@ -1,0 +1,220 @@
+#!/usr/bin/env node
+/**
+ * token-guard CLI.
+ *
+ * Modules are imported lazily, per command. `tg doctor --self` must be able to report that the
+ * audit is dead — which means it cannot itself die at import time when the audit is dead.
+ * A diagnostic that crashes on the condition it diagnoses is not a diagnostic.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { CLAUDE_HOME, TG_HOME, readSafe, tildify } from '../lib/util.mjs';
+
+const [, , cmd, ...args] = process.argv;
+const has = (flag) => args.includes(flag);
+const value = (flag) => {
+  const i = args.indexOf(flag);
+  return i >= 0 ? args[i + 1] : undefined;
+};
+
+const ICON = { critical: '🚨', warning: '⚠️ ', info: 'ℹ️ ' };
+const n = (x) => x.toLocaleString('en-US');
+const config = async () => (await import('../lib/config.mjs')).loadConfig();
+
+const safeReaddir = (d) => {
+  try {
+    return fs.readdirSync(d);
+  } catch {
+    return [];
+  }
+};
+
+function latestTranscript() {
+  const root = path.join(CLAUDE_HOME, 'projects');
+  let best = null;
+  for (const dir of safeReaddir(root)) {
+    const full = path.join(root, dir);
+    for (const f of safeReaddir(full)) {
+      if (!f.endsWith('.jsonl')) continue;
+      const p = path.join(full, f);
+      const { mtimeMs } = fs.statSync(p);
+      if (!best || mtimeMs > best.mtimeMs) best = { path: p, mtimeMs };
+    }
+  }
+  return best?.path ?? null;
+}
+
+/**
+ * The same liveness proof token-guard demands of everyone else's hooks. A static scan cannot see
+ * that a fail-open hook has quietly stopped working — only running it can.
+ */
+async function cmdSelfTest() {
+  const { runSelfTest } = await import('../lib/selftest.mjs');
+  const { checks, ok } = runSelfTest();
+  console.log('token-guard self-test — 自分のフックが本当に生きているか\n');
+  for (const c of checks) console.log(`  ${c.ok ? '✅' : '🚨'} ${c.name}\n      ${c.detail}`);
+  console.log(`\n${ok ? '✅ token-guard は生きています。' : '🚨 token-guard は登録されていても発火していません。'}`);
+  process.exitCode = ok ? 0 : 1;
+}
+
+async function cmdDoctor() {
+  if (has('--self')) return cmdSelfTest();
+  const { diagnose } = await import('../lib/doctor.mjs');
+  const { hooks, findings } = diagnose();
+  console.log(`token-guard doctor — 登録フック ${hooks.length} 本\n`);
+  if (!findings.length) console.log('✅ 問題は見つかりませんでした。');
+  for (const f of findings) {
+    console.log(`${ICON[f.severity]} [${f.code}] ${f.message}`);
+    if (f.fix) console.log(`   → ${f.fix}`);
+  }
+  const inert = findings.filter((f) => f.code === 'INERT_HOOK');
+  if (inert.length) {
+    console.log(
+      `\n${inert.length} 本のフックが「登録されているのに一度も発火しない」状態です。` +
+        '\n設定上は有効に見えるため、これは静かな品質担保の喪失です。',
+    );
+  }
+  console.log('\n自分自身の生存確認は `tg doctor --self`。静的検査では発火しないフックは見抜けません。');
+  process.exitCode = findings.some((f) => f.severity === 'critical') ? 1 : 0;
+}
+
+async function cmdAudit() {
+  const { readTranscript, sessionCwd } = await import('../lib/transcript.mjs');
+  const { audit, formatFindings } = await import('../lib/verdict.mjs');
+
+  const file = args.find((a) => !a.startsWith('-')) ?? latestTranscript();
+  if (!file || !fs.existsSync(file)) {
+    console.error('transcript が見つかりません。パスを指定してください。');
+    process.exitCode = 2;
+    return;
+  }
+  const entries = readTranscript(file);
+  const cwd = sessionCwd(entries);
+  const { actual, findings, honestNegations } = audit(entries, await config(), null, file, cwd);
+
+  console.log(`transcript: ${tildify(file)}`);
+  console.log(
+    `実行実績: agents=${actual.agents} (直接 ${actual.agentToolUses} / 実体 ${actual.subagentRuns ?? 'n/a'})` +
+      `  edits=${actual.edits}  skills=${JSON.stringify(actual.skills)}  turns=${actual.userTurns}` +
+      `  approval gates=${actual.questions}\n`,
+  );
+  if (!findings.length) console.log('✅ 申告と実行に食い違いはありません。');
+  else console.log(formatFindings(findings));
+  for (const h of honestNegations) {
+    console.log(`\n👍 "${h.skill}" を呼んでいないと正直に申告しています (${h.count} 箇所)。`);
+  }
+  process.exitCode = findings.some((f) => f.severity === 'critical') ? 1 : 0;
+}
+
+async function cmdFixedCost() {
+  const { fixedCostReport } = await import('../lib/fixedcost.mjs');
+  const r = fixedCostReport();
+  console.log('セッション固定費 (毎回、タスク本文を読む前に払うぶん)\n');
+  console.log(`  常時ロード          ${n(r.rules.chars).padStart(8)} chars  ≈ ${n(r.rules.tokens).padStart(7)} tokens`);
+  console.log(`  スキル説明 ${String(r.skills.count).padStart(3)} 件   ${n(r.skills.chars).padStart(8)} chars  ≈ ${n(r.skills.tokens).padStart(7)} tokens`);
+  console.log(`  ${'─'.repeat(56)}`);
+  console.log(`  合計                ${n(r.totalChars).padStart(8)} chars  ≈ ${n(r.totalTokens).padStart(7)} tokens\n`);
+
+  console.log('常時ロードの内訳 (上位10):');
+  for (const f of r.rules.files.slice(0, 10)) console.log(`  ${String(f.tokens).padStart(6)} tok  ${f.path}`);
+
+  console.log('\nスキル説明の重い順 (上位10):');
+  for (const s of r.skills.top.slice(0, 10)) console.log(`  ${String(s.tokens).padStart(6)} tok  ${s.name}`);
+
+  const loaded = r.archives.filter((a) => a.loadedAtStartup);
+  console.log(`\nアーカイブ: ${r.archives.length} ディレクトリ / 起動時ロードされるもの ${loaded.length} 件`);
+  for (const a of loaded) console.log(`  ⚠️  ${a.path}`);
+  if (r.archives.length && !loaded.length) console.log('  (SKILL.md を含まないため起動時コストはゼロ)');
+
+  console.log('\n※ tokens は概算です (CJK 1.2 chars/token + Latin 4 chars/token)。chars は UTF-16 文字数でバイト数ではありません。');
+}
+
+async function cmdSkillBudget() {
+  const { checkSkillBudget } = await import('../lib/skillbudget.mjs');
+  const cfg = await config();
+  const { total, violations } = checkSkillBudget(cfg);
+  console.log(`SKILL.md 行数上限 (既定 ${cfg.skillBudget.defaultMaxLines} 行) — 対象 ${total} スキル\n`);
+  if (!violations.length) {
+    console.log('✅ 超過なし。');
+    return;
+  }
+  for (const v of violations.slice(0, has('--all') ? violations.length : 15)) {
+    console.log(`  ${String(v.lines).padStart(4)} / ${String(v.limit).padEnd(4)} (+${String(v.over).padEnd(4)}) ${v.name}`);
+  }
+  if (!has('--all') && violations.length > 15) console.log(`  … 他 ${violations.length - 15} 件 (--all で全表示)`);
+  console.log(`\n超過 ${violations.length} / ${total} 件。`);
+  process.exitCode = has('--strict') ? 1 : 0;
+}
+
+async function cmdCadence() {
+  const { cadenceStatus, recordCadence } = await import('../lib/skillbudget.mjs');
+  const record = value('--record');
+  if (record) {
+    console.log(`記録しました: ${JSON.stringify(recordCadence(record))}`);
+    return;
+  }
+  const s = cadenceStatus(await config());
+  console.log(`ledger: ${s.ledgerPath}`);
+  if (s.legacyPaths.length) {
+    console.log(`旧 ledger を検出: ${s.legacyPaths.map(tildify).join(', ')}`);
+    console.log('  ※ team-pipeline.md は `memory/last_skill_review.md` という相対パスを参照しています。');
+    console.log('    どこからの相対かが未定義なため、この cadence は事実上発火しません。');
+  }
+  console.log(`\nスキルレビュー  最終 ${s.lastSkillReview ?? '未記録'} (${s.skillReviewAgeDays ?? '?'} 日前) → ${s.skillReviewDue ? '要実施' : 'OK'}`);
+  console.log(`自己評価        最終 ${s.lastSelfEval ?? '未記録'} (${s.selfEvalAgeDays ?? '?'} 日前) → ${s.selfEvalDue ? '要実施' : 'OK'}`);
+}
+
+function cmdLedger() {
+  const id = args.find((a) => !a.startsWith('-'));
+  const dir = path.join(TG_HOME, 'sessions');
+  if (!id) {
+    const files = safeReaddir(dir).filter((f) => f.endsWith('.jsonl'));
+    console.log(files.length ? `session ledgers:\n${files.map((f) => `  ${f.replace('.jsonl', '')}`).join('\n')}` : 'ledger はまだありません。');
+    return;
+  }
+  const raw = readSafe(path.join(dir, `${id}.jsonl`));
+  if (!raw) {
+    console.error(`ledger が見つかりません: ${id}`);
+    process.exitCode = 2;
+    return;
+  }
+  const counts = Object.create(null);
+  for (const line of raw.split('\n').filter(Boolean)) {
+    try {
+      const r = JSON.parse(line);
+      const key = r.tool === 'Skill' ? `Skill:${r.skill}` : r.tool;
+      counts[key] = (counts[key] || 0) + 1;
+    } catch {
+      /* skip a torn line */
+    }
+  }
+  for (const [k, v] of Object.entries(counts).sort((a, b) => b[1] - a[1])) console.log(`  ${String(v).padStart(4)}  ${k}`);
+}
+
+const COMMANDS = {
+  doctor: cmdDoctor,
+  audit: cmdAudit,
+  'fixed-cost': cmdFixedCost,
+  'skill-budget': cmdSkillBudget,
+  cadence: cmdCadence,
+  ledger: cmdLedger,
+};
+
+const USAGE = `token-guard — 申告ではなく実行痕跡でセッションを監査する
+
+  tg doctor                  hook 構成を診断する (不発フックの検出を含む)
+  tg doctor --self           token-guard 自身のフックが発火するかを実行して確かめる
+  tg audit [transcript]      申告 vs 実行を突き合わせる (既定: 最新の transcript)
+  tg fixed-cost              毎セッションの固定費を実測する
+  tg skill-budget [--all]    SKILL.md の行数上限を検査する [--strict で非ゼロ終了]
+  tg cadence [--record skill-review|self-eval]
+  tg ledger [session-id]     hook が記録した実ディスパッチを表示する
+
+環境変数: TOKEN_GUARD_MODE=off|warn|enforce  TOKEN_GUARD_HOME=<dir>`;
+
+if (!cmd || cmd === '--help' || cmd === '-h' || !COMMANDS[cmd]) {
+  console.log(USAGE);
+  process.exitCode = cmd && !COMMANDS[cmd] ? 2 : 0;
+} else {
+  await COMMANDS[cmd]();
+}
